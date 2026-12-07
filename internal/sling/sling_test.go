@@ -22,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formulatest"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -4175,6 +4176,69 @@ func TestSlingAttachGraphFormulaMultiItemConvoyRootDoesNotBlockMemberLaunch(t *t
 	}
 	if result.WorkflowID == blocking.ID {
 		t.Fatalf("WorkflowID = %q, want a root distinct from the convoy-level launch's", result.WorkflowID)
+	}
+}
+
+// TestLiveConvoyTrackedWorkflowRootsFindsRepointedRoot covers a live root
+// whose gc.input_convoy_id a formula step has repointed at a convoy the run
+// created later (a build formula's decompose step does this for its drain).
+// The root still names its launch convoy in gc.var.convoy_id, stamped at
+// creation, so the guard must still find it and refuse a second launch of
+// the same formula against the same bead.
+func TestLiveConvoyTrackedWorkflowRootsFindsRepointedRoot(t *testing.T) {
+	deps := graphV2ConvoyFirstSlingTestConfig(t)
+	source, err := deps.Store.Create(beads.Bead{ID: "BL-81", Title: "work", Type: "task", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch, err := deps.Store.Create(beads.Bead{
+		Title:    "input convoy for " + source.ID,
+		Type:     "convoy",
+		Status:   "open",
+		Metadata: map[string]string{beadmeta.SyntheticMetadataKey: "true"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := convoycore.TrackItemIn(convoycore.MemberClasses{Convoy: beadstest.Work(deps.Store)}, launch.ID, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The convoy the run created mid-flight and repointed its root at.
+	later, err := deps.Store.Create(beads.Bead{Title: "convoy the run made", Type: "convoy", Status: "open"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := trackedGraphV2Root(t, deps.Store, launch.ID, "graph-work", "open")
+	repointed := later.ID
+	launchVar := launch.ID
+	if err := deps.Store.Update(root.ID, beads.UpdateOpts{Metadata: map[string]string{
+		beadmeta.InputConvoyIDMetadataKey:               repointed,
+		beadmeta.FormulaVarPrefix + graphv2.ConvoyIDVar: launchVar,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	roots, err := liveConvoyTrackedWorkflowRoots(deps.Store, deps.GraphStore, source.ID, "graph-work")
+	if err != nil {
+		t.Fatalf("liveConvoyTrackedWorkflowRoots: %v", err)
+	}
+	if len(roots) != 1 || roots[0].ID != root.ID {
+		t.Fatalf("liveConvoyTrackedWorkflowRoots = %+v, want exactly the repointed live root %s", roots, root.ID)
+	}
+
+	err = checkLegacySourceWorkflowConflict(deps, source.ID, "graph-work", false)
+	var conflictErr *sourceworkflow.ConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("checkLegacySourceWorkflowConflict error = %v, want a ConflictError for the repointed live root", err)
+	}
+
+	// Once that root is closed, the same launch is no longer blocked.
+	closed := "closed"
+	if err := deps.Store.Update(root.ID, beads.UpdateOpts{Status: &closed}); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkLegacySourceWorkflowConflict(deps, source.ID, "graph-work", false); err != nil {
+		t.Fatalf("checkLegacySourceWorkflowConflict error = %v, want nil after the repointed root closed", err)
 	}
 }
 
