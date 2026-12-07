@@ -11,6 +11,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	convoycore "github.com/gastownhall/gascity/internal/convoy"
+	"github.com/gastownhall/gascity/internal/graphv2"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sourceworkflow"
@@ -94,7 +95,8 @@ func CollectAttachedBeads(parent beads.Bead, store beads.Store, childQuerier Bea
 // (convoycore.TrackingConvoysForItem), filtered to the workflow roots that
 // were launched from that convoy -- identified by gc.input_convoy_id, which
 // stampGraphV2RootMetadata (sling.go) stamps on every graph.v2 root at
-// instantiation time -- and further filtered to formulaName via
+// instantiation time, or by gc.var.convoy_id (see below) -- and further
+// filtered to formulaName via
 // gc.formula_name (stamped on every formula's root step unconditionally,
 // formula/compile.go).
 //
@@ -117,6 +119,17 @@ func CollectAttachedBeads(parent beads.Bead, store beads.Store, childQuerier Bea
 // write time). rootStore is queried for the roots themselves, which may live
 // in a different store when graph beads are relocated (deps.graphStore()).
 // The common case passes the same store for both.
+//
+// Both keys are consulted because gc.input_convoy_id is not stable for the
+// life of a run: a formula step may legitimately repoint it at a convoy the
+// run creates later (a build formula's decompose step repoints it at its
+// implementation convoy so the drain step reads the right members). After
+// that, a lookup by gc.input_convoy_id alone no longer reaches the live root
+// from the bead's own launch convoy, and a second launch of the same formula
+// against the same bead goes through. gc.var.convoy_id carries the same
+// launch convoy -- the root stamps its formula vars at creation on both
+// root-creation paths (molecule.stampFormulaVars and graph-apply) -- and no
+// formula rewrites it, so a root is found through either key.
 func liveConvoyTrackedWorkflowRoots(convoyStore, rootStore beads.Store, beadID, formulaName string) ([]beads.Bead, error) {
 	beadID = strings.TrimSpace(beadID)
 	formulaName = strings.TrimSpace(formulaName)
@@ -160,11 +173,13 @@ func liveConvoyTrackedWorkflowRoots(convoyStore, rootStore beads.Store, beadID, 
 		if strings.TrimSpace(convoy.Metadata[beadmeta.SyntheticMetadataKey]) != "true" {
 			continue
 		}
-		matches, err := rootStore.ListByMetadata(map[string]string{
-			beadmeta.InputConvoyIDMetadataKey: convoy.ID,
-		}, 0, beads.WithBothTiers)
-		if err != nil {
-			return nil, fmt.Errorf("listing workflow roots for input convoy %s: %w", convoy.ID, err)
+		var matches []beads.Bead
+		for _, key := range launchConvoyKeys {
+			found, err := rootStore.ListByMetadata(map[string]string{key: convoy.ID}, 0, beads.WithBothTiers)
+			if err != nil {
+				return nil, fmt.Errorf("listing workflow roots for input convoy %s: %w", convoy.ID, err)
+			}
+			matches = append(matches, found...)
 		}
 		for _, root := range matches {
 			if convoycore.IsTerminalStatus(root.Status) || !IsWorkflowAttachment(root) {
@@ -184,6 +199,14 @@ func liveConvoyTrackedWorkflowRoots(convoyStore, rootStore beads.Store, beadID, 
 		return strings.Compare(a.ID, b.ID)
 	})
 	return roots, nil
+}
+
+// launchConvoyKeys are the root metadata keys that name the convoy a
+// graph.v2 run was launched from: the mutable gc.input_convoy_id, and the
+// launch-time formula var gc.var.convoy_id, which nothing rewrites.
+var launchConvoyKeys = []string{
+	beadmeta.InputConvoyIDMetadataKey,
+	beadmeta.FormulaVarPrefix + graphv2.ConvoyIDVar,
 }
 
 // LiveConvoyTrackedWorkflowRoots is the exported form of
